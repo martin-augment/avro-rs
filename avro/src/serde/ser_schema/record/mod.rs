@@ -97,6 +97,14 @@ impl<'s, 'w, W: Write, S: Borrow<Schema>> RecordSerializer<'s, 'w, W, S> {
         })
     }
 
+    fn position_of(&self, name: &str) -> Option<usize> {
+        // Fields usually arrive in schema order, so check the next field before the lookup table
+        match self.record.fields.get(self.field_position) {
+            Some(field) if field.name == name => Some(self.field_position),
+            _ => self.record.lookup.get(name).copied(),
+        }
+    }
+
     fn serialize_next_field<T: ?Sized + Serialize>(
         &mut self,
         position: usize,
@@ -115,8 +123,11 @@ impl<'s, 'w, W: Write, S: Borrow<Schema>> RecordSerializer<'s, 'w, W, S> {
                     .map_err(|e| self.field_error(self.field_position, e))?;
                 self.field_position += 1;
 
-                // Write any fields that were already received and can now be written
-                while let Some(bytes) = self.cache.remove(&self.field_position) {
+                // Write any fields that were already received and can now be written.
+                // `remove` hashes the key even when the cache is empty, so check that first.
+                while !self.cache.is_empty()
+                    && let Some(bytes) = self.cache.remove(&self.field_position)
+                {
                     self.writer.write_all(&bytes).map_err(Details::WriteBytes)?;
                     self.bytes_written += bytes.len();
                     self.field_position += 1;
@@ -135,14 +146,22 @@ impl<'s, 'w, W: Write, S: Borrow<Schema>> RecordSerializer<'s, 'w, W, S> {
                     )?)
                     .map_err(|e| self.field_error(position, e))?;
                 if self.cache.insert(position, bytes).is_some() {
-                    Err(Details::FieldNameDuplicate(field.name.clone()).into())
+                    Err(Details::SerializeDuplicateField {
+                        field_name: field.name.clone(),
+                        record_schema: self.record.clone(),
+                    }
+                    .into())
                 } else {
                     Ok(())
                 }
             }
             Ordering::Greater => {
                 // This field is already written to the writer so we got a duplicate
-                Err(Details::FieldNameDuplicate(field.name.clone()).into())
+                Err(Details::SerializeDuplicateField {
+                    field_name: field.name.clone(),
+                    record_schema: self.record.clone(),
+                }
+                .into())
             }
         }
     }
@@ -182,7 +201,7 @@ impl<'s, 'w, W: Write, S: Borrow<Schema>> SerializeStruct for RecordSerializer<'
     where
         T: ?Sized + Serialize,
     {
-        if let Some(position) = self.record.lookup.get(key).copied() {
+        if let Some(position) = self.position_of(key) {
             self.serialize_next_field(position, value)
         } else {
             Err(Details::GetField(key.to_string()).into())
@@ -190,7 +209,7 @@ impl<'s, 'w, W: Write, S: Borrow<Schema>> SerializeStruct for RecordSerializer<'
     }
 
     fn skip_field(&mut self, key: &'static str) -> Result<(), Self::Error> {
-        if let Some(position) = self.record.lookup.get(key).copied() {
+        if let Some(position) = self.position_of(key) {
             self.serialize_default(position)
         } else {
             Err(Details::GetField(key.to_string()).into())
@@ -211,7 +230,7 @@ impl<'s, 'w, W: Write, S: Borrow<Schema>> SerializeMap for RecordSerializer<'s, 
         T: ?Sized + Serialize,
     {
         let name = key.serialize(StringSerializer)?;
-        if let Some(position) = self.record.lookup.get(&name).copied() {
+        if let Some(position) = self.position_of(&name) {
             self.map_position = Some(position);
             Ok(())
         } else {
@@ -240,7 +259,7 @@ impl<'s, 'w, W: Write, S: Borrow<Schema>> SerializeMap for RecordSerializer<'s, 
         V: ?Sized + Serialize,
     {
         let name = key.serialize(StringSerializer)?;
-        if let Some(position) = self.record.lookup.get(&name).copied() {
+        if let Some(position) = self.position_of(&name) {
             self.serialize_next_field(position, value)
         } else {
             Err(Details::FieldName(name.to_string()).into())

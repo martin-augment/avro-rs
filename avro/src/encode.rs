@@ -220,10 +220,7 @@ pub(crate) fn encode_internal<W: Write, S: Borrow<Schema>>(
         Value::Enum(i, _) => encode_int(*i as i32, writer),
         Value::Union(idx, item) => {
             if let Schema::Union(ref inner) = *schema {
-                let inner_schema = inner
-                    .schemas
-                    .get(*idx as usize)
-                    .expect("Invalid Union validation occurred");
+                let inner_schema = inner.get_variant(*idx as usize)?;
                 encode_long(*idx as i64, &mut *writer)?;
                 encode_internal(item, inner_schema, names, enclosing_namespace, &mut *writer)
             } else {
@@ -368,23 +365,24 @@ pub(crate) fn encode_internal<W: Write, S: Borrow<Schema>>(
     }
 }
 
-pub fn encode_to_vec(value: &Value, schema: &Schema) -> AvroResult<Vec<u8>> {
-    let mut buffer = Vec::new();
-    encode(value, schema, &mut buffer)?;
-    Ok(buffer)
-}
-
 #[cfg(test)]
 #[allow(clippy::expect_fun_call)]
 pub(crate) mod tests {
     use super::*;
     use crate::error::{Details, Error};
+    use crate::util::Quirks;
     use apache_avro_test_helper::TestResult;
     use pretty_assertions::assert_eq;
     use uuid::Uuid;
 
     pub(crate) fn success(value: &Value, schema: &Schema) -> String {
         format!("Value: {value:?}\n should encode with schema:\n{schema:?}")
+    }
+
+    fn encode_to_vec(value: &Value, schema: &Schema) -> AvroResult<Vec<u8>> {
+        let mut buffer = Vec::new();
+        encode(value, schema, &mut buffer)?;
+        Ok(buffer)
     }
 
     #[test]
@@ -1002,6 +1000,105 @@ pub(crate) mod tests {
 
         let encoded = encode_to_vec(&value, &schema)?;
         assert_eq!(encoded, &[0x0, 0x0, 0x0, 0xA0, 0x99, 0x99, 0xB9, 0x3F]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn avro_rs_752_encode_record_with_field_alias_shared_by_fields() -> TestResult {
+        let schema = Schema::parse_str_with_quirks(
+            r#"{
+            "type": "record",
+            "name": "R",
+            "fields": [
+                {"name": "a", "type": "string", "aliases": ["z"]},
+                {"name": "b", "type": "int", "aliases": ["z"]}
+            ]
+        }"#,
+            Quirks::ALLOW_DUPLICATE_ALIASES,
+        )?;
+        let value = Value::Record(vec![
+            ("a".to_string(), Value::Int(1)),
+            ("z".to_string(), Value::Int(2)),
+        ]);
+
+        assert!(value.validate(&schema).is_err());
+        match encode_to_vec(&value, &schema).map_err(Error::into_details) {
+            Err(Details::NoEntryInLookupTable(name, _)) => assert_eq!(name, "b"),
+            other => {
+                return Err(
+                    format!("Expected Details::NoEntryInLookupTable, got {other:?}").into(),
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn avro_rs_752_validate_record_with_field_alias_equal_to_another_field_name_relaxed()
+    -> TestResult {
+        let schema = Schema::parse_str_with_quirks(
+            r#"{
+            "type": "record",
+            "name": "R",
+            "fields": [
+                {"name": "x", "type": {"type": "fixed", "name": "F2", "size": 2}},
+                {"name": "y", "type": {"type": "fixed", "name": "F4", "size": 4}, "aliases": ["x"]}
+            ]
+        }"#,
+            Quirks::ALLOW_DUPLICATE_ALIASES,
+        )?;
+        let value = Value::Record(vec![
+            ("x".to_string(), Value::Fixed(4, vec![1, 2, 3, 4])),
+            ("y".to_string(), Value::Fixed(4, vec![3, 4, 5, 6])),
+        ]);
+
+        assert!(value.validate(&schema).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn avro_rs_752_encode_record_with_field_alias_equal_to_another_field_name_relaxed() -> TestResult
+    {
+        let schema = Schema::parse_str_with_quirks(
+            r#"{
+            "type": "record",
+            "name": "R",
+            "fields": [
+                {"name": "x", "type": ["null", "string"]},
+                {"name": "y", "type": ["null", "string"], "aliases": ["x"]}
+            ]
+        }"#,
+            Quirks::ALLOW_DUPLICATE_ALIASES,
+        )?;
+        let value = Value::Record(vec![(
+            "x".to_string(),
+            Value::Union(1, Box::new(Value::String("s".to_string()))),
+        )]);
+
+        match encode_to_vec(&value, &schema).map_err(Error::into_details) {
+            Err(Details::NoEntryInLookupTable(name, _)) => assert_eq!(name, "y"),
+            other => {
+                return Err(
+                    format!("Expected Details::NoEntryInLookupTable, got {other:?}").into(),
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn avro_rs_772_encode_union_out_of_bounds_index_returns_error() -> TestResult {
+        let schema = Schema::parse_str(r#"["null", "int"]"#)?;
+        let value = Value::Union(2, Box::new(Value::Int(42)));
+
+        assert_eq!(
+            encode_to_vec(&value, &schema).unwrap_err().to_string(),
+            "Union index 2 out of bounds, union has only 2 variants"
+        );
 
         Ok(())
     }
